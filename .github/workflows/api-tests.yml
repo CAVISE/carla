@@ -1,0 +1,20 @@
+name: CARLA API tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  api-tests:
+    uses: CAVISE/pipelines/.github/workflows/python-pytest.yml@main
+    with:
+      python-versions: '["3.12"]'
+      requirements-file: api/tests/requirements.txt
+      cache-dependency-path: |
+        api/requirements.txt
+        api/tests/requirements.txt
+      pytest-test-path: api/tests
