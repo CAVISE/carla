@@ -137,3 +137,74 @@ def test_stop_kills_unresponsive_group(api, process, monkeypatch):
     assert result["state"] == "STOPPED"
     assert api.process is None
     assert [call.args for call in process.send_signal.call_args_list] == [(process.pid, api.signal.SIGINT), (process.pid, api.signal.SIGKILL)]
+
+
+@pytest.mark.parametrize(("exitcode", "state"), [(0, "STOPPED"), (1, "FAILED")])
+def test_observed_exit_retires_group(api, process, monkeypatch, tmp_path, exitcode, state):
+    """Neither stop nor shutdown may signal a recycled group after natural exit."""
+    process.returncode = exitcode
+    monkeypatch.setattr(api.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    api.process = None
+    with TestClient(api.app) as client:
+        assert client.post("/v1/run").status_code == 200
+        expected = {"state": state, "pid": process.pid, "returncode": exitcode}
+        assert client.get("/v1/status").json() == expected
+        restored = api.Occupancy(tmp_path)
+        assert not restored.uncertain
+        restored.close()
+
+        monkeypatch.setattr(api, "_group_exists", lambda pid: True)
+        assert client.post("/v1/stop").json() == expected
+        assert client.get("/v1/status").json() == expected
+    process.send_signal.assert_not_called()
+
+
+def test_shutdown_does_not_signal_after_launcher_exit(api, process, monkeypatch):
+    """When the launcher exits during stop, timeout escalation must leave surviving groups alone."""
+
+    async def timeout(awaitable, timeout):
+        process.returncode = 0
+        awaitable.close()
+        raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(api.asyncio, "wait_for", timeout)
+    monkeypatch.setattr(api, "_group_exists", lambda pid: True)
+    with TestClient(api.app) as client:
+        assert client.post("/v1/stop").status_code == 504
+        assert client.get("/v1/status").json()["state"] == "UNKNOWN"
+    process.send_signal.assert_called_once_with(process.pid, api.signal.SIGINT)
+
+
+def test_stop_after_launcher_exit(api, client, process):
+    """A direct stop after a failed exit retains the failure without signalling the old group."""
+    process.returncode = 1
+    process.wait = AsyncMock(return_value=1)
+    assert client.post("/v1/stop").json()["state"] == "FAILED"
+    process.send_signal.assert_not_called()
+
+
+def test_status_during_stop_retires_group_once(api, process, monkeypatch):
+    """Status stays responsive and may observe completion before the stop waiter resumes."""
+
+    async def check():
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def wait():
+            entered.set()
+            await finish.wait()
+
+        process.wait = wait
+        stopping = asyncio.create_task(api.stop())
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        try:
+            assert (await asyncio.wait_for(api.status(), timeout=1))["state"] == "STOPPING"
+            process.returncode = -api.signal.SIGINT
+            assert (await api.status())["state"] == "STOPPED"
+            monkeypatch.setattr(api, "_group_exists", lambda pid: True)
+        finally:
+            finish.set()
+        assert (await asyncio.wait_for(stopping, timeout=1))["state"] == "STOPPED"
+        process.send_signal.assert_called_once_with(process.pid, api.signal.SIGINT)
+
+    asyncio.run(check())
