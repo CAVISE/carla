@@ -11,7 +11,8 @@ from fastapi.testclient import TestClient
 
 
 @pytest.fixture
-def api(monkeypatch, caplog):
+def api(monkeypatch, caplog, tmp_path):
+    monkeypatch.setenv("CAVISE_ADAPTER_STATE_DIR", str(tmp_path))
     spec = importlib.util.spec_from_file_location("component_api", Path(__file__).resolve().parents[1] / "main.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -23,7 +24,8 @@ def api(monkeypatch, caplog):
 
 @pytest.fixture
 def client(api):
-    yield TestClient(api.app)
+    with TestClient(api.app) as client:
+        yield client
 
 
 @pytest.fixture
@@ -87,27 +89,27 @@ def test_timeout_can_retry(api, client, process, monkeypatch, caplog):
 
 
 def test_start_and_duplicate(api, client, monkeypatch, caplog):
-    spawn = AsyncMock(return_value=Mock(pid=12345, returncode=None))
+    spawn = AsyncMock(return_value=Mock(pid=12345, returncode=None, wait=AsyncMock()))
     monkeypatch.setattr(api.asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr(Path, "is_file", lambda path: True)
+    monkeypatch.setattr(api.os, "killpg", Mock())
     assert client.post("/v1/run?scenario=demo").status_code in (200, 202)
     assert client.get("/v1/status").json()["pid"] == 12345
     assert client.post("/v1/run?scenario=demo").status_code in (200, 409)
-    assert spawn.await_count == 1
+    spawn.assert_awaited_once_with("/workspace/CarlaUnreal.sh", "-quality-level=Low", "-RenderOffScreen", start_new_session=True)
     assert "started" in caplog.text
 
 
 def test_start_failure_can_retry(api, client, monkeypatch, caplog):
     spawn = AsyncMock(side_effect=FileNotFoundError("private executable"))
     monkeypatch.setattr(api.asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr(Path, "is_file", lambda path: True)
+    monkeypatch.setattr(api.os, "killpg", Mock())
     response = client.post("/v1/run?scenario=demo")
     assert response.status_code == 500
     assert "private executable" not in response.text
     assert api.process is None
     assert any(record.exc_info for record in caplog.records)
     spawn.side_effect = None  # noqa: DC05 - Read by unittest.mock when the mock is called.
-    spawn.return_value = Mock(pid=12345, returncode=None)  # noqa: DC05 - Read by unittest.mock when the mock is called.
+    spawn.return_value = Mock(pid=12345, returncode=None, wait=AsyncMock())  # noqa: DC05 - Read by unittest.mock when the mock is called.
     assert client.post("/v1/run?scenario=demo").status_code in (200, 202)
 
 

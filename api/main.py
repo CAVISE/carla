@@ -5,9 +5,12 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 import signal
 from enum import StrEnum
+from pathlib import Path
 from fastapi import FastAPI, APIRouter, HTTPException
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
+
+from api.persistence import Occupancy
 
 
 class QualityLevel(StrEnum):
@@ -22,25 +25,39 @@ API_VERSION = "v1"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    global occupancy
+    occupancy = Occupancy(Path(os.environ.get("CAVISE_ADAPTER_STATE_DIR", ".adapter-state")))
     try:
         yield
     finally:
-        if process is not None:
-            current = process
-            try:
-                await stop()
-            except HTTPException:
-                logger.warning("Forcing process shutdown: pid=%s", current.pid)
+        try:
+            if process is not None and not occupancy.uncertain:
+                current = process
                 try:
-                    os.killpg(current.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    logger.info("Process already exited: pid=%s", current.pid)
-                await current.wait()
+                    await stop()
+                except HTTPException as error:
+                    if error.status_code != 504:
+                        raise
+                    logger.warning("Forcing process shutdown: pid=%s", current.pid)
+                    try:
+                        os.killpg(current.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        logger.info("Process already exited: pid=%s", current.pid)
+                    try:
+                        await asyncio.wait_for(_wait_for_group(current), timeout=5)
+                    except TimeoutError:
+                        logger.error("Process group still occupied at shutdown: pid=%s", current.pid)
+                    else:
+                        _record_stopped(current)
+        finally:
+            occupancy.close()
+            occupancy = None
 
 
 app = FastAPI(lifespan=lifespan)
 router = APIRouter(prefix=f"/{API_VERSION}")
 process = None
+occupancy: Occupancy | None = None
 process_lock = asyncio.Lock()
 stop_requested = False
 last_pid = None
@@ -65,6 +82,17 @@ async def _wait_for_group(current: asyncio.subprocess.Process) -> None:
         await asyncio.sleep(0.1)
 
 
+def _record_stopped(current: asyncio.subprocess.Process) -> None:
+    """Release occupancy once the process group has exited."""
+    global process, stop_requested, last_pid, last_returncode
+    if occupancy is not None:
+        occupancy.clear()
+    last_pid = current.pid
+    last_returncode = current.returncode
+    process = None
+    stop_requested = False
+
+
 @app.middleware("http")
 async def log_requests(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:  # noqa: DC02 - Registered middleware.
     """Report expected rejections and translate operating-system failures."""
@@ -82,6 +110,8 @@ async def log_requests(request: Request, call_next: Callable[[Request], Awaitabl
 
 @router.get("/status")
 async def status() -> dict[str, str | int | None]:  # noqa: DC02 - Registered HTTP route.
+    if occupancy is not None and occupancy.uncertain:
+        return {"state": "UNKNOWN", "pid": None, "returncode": None}
     if process is None:
         state = "IDLE" if last_pid is None else "STOPPED"
         return {"state": state, "pid": last_pid, "returncode": last_returncode}
@@ -92,11 +122,13 @@ async def status() -> dict[str, str | int | None]:  # noqa: DC02 - Registered HT
     return {"state": state, "pid": process.pid, "returncode": process.returncode}
 
 
-@router.post("/run")
+@router.post("/run", responses={409: {"description": "Previous execution ownership is unknown"}})
 async def run(render_off_screen: bool = True, quality_level: QualityLevel = QualityLevel.LOW) -> dict[str, str]:
     global process, stop_requested
     logger.info("Run requested: render_off_screen=%s quality_level=%s", render_off_screen, quality_level)
     async with process_lock:
+        if occupancy is not None and occupancy.uncertain:
+            raise HTTPException(409, "Previous execution ownership is unknown; verify container cleanup")
         if process is None or (process.returncode is not None and not _group_exists(process.pid)):
             cmd = [
                 "/workspace/CarlaUnreal.sh",
@@ -104,10 +136,22 @@ async def run(render_off_screen: bool = True, quality_level: QualityLevel = Qual
             ]
             if render_off_screen:
                 cmd.append("-RenderOffScreen")
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                start_new_session=True,
-            )
+            if occupancy is not None:
+                if process is not None:
+                    _record_stopped(process)
+                occupancy.reserve()
+            try:
+                process = await asyncio.create_subprocess_exec(*cmd, start_new_session=True)
+            except OSError:
+                if occupancy is not None:
+                    occupancy.clear()
+                raise
+            except BaseException:
+                if occupancy is not None:
+                    occupancy.uncertain = True
+                raise
+            if occupancy is not None:
+                occupancy.started(process.pid)
             stop_requested = False
             logger.info("Process started: pid=%s", process.pid)
             return {"message": f"Start process {process}"}
@@ -116,11 +160,13 @@ async def run(render_off_screen: bool = True, quality_level: QualityLevel = Qual
             return {"message": f"Process {process} already in progress"}
 
 
-@router.post("/stop")
+@router.post("/stop", responses={409: {"description": "Previous execution ownership is unknown"}})
 async def stop() -> dict[str, str | int | None]:
-    global process, stop_requested, last_pid, last_returncode
+    global stop_requested
     logger.info("Stop requested")
     async with process_lock:
+        if occupancy is not None and occupancy.uncertain:
+            raise HTTPException(409, "Cannot signal a process whose ownership is unknown")
         if process is None:
             return {"state": "IDLE" if last_pid is None else "STOPPED", "pid": last_pid, "returncode": last_returncode}
 
@@ -150,10 +196,7 @@ async def stop() -> dict[str, str | int | None]:
                 )
 
         logger.info("Process stopped: pid=%s returncode=%s", current.pid, current.returncode)
-        last_pid = current.pid
-        last_returncode = current.returncode
-        process = None
-        stop_requested = False
+        _record_stopped(current)
         return {"state": "IDLE" if last_pid is None else "STOPPED", "pid": last_pid, "returncode": last_returncode}
 
 
