@@ -1,2 +1,2 @@
-numpy==2.5.5
+numpy==2.6.0
 pygame==2.6.1
